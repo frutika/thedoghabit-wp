@@ -201,11 +201,16 @@ def call_lumenta(topic, env, dry_run):
         }
 
     def do_call():
+        # dog_blog_post (12/2026): vlastiti prompt za JRT nišu na Opusu 5.5
+        # umjesto općeg seo_blog_post na Haikuu. Povratak bez deploya
+        # Lumente: LUMENTA_BLOG_TOOL=seo_blog_post u .env.
+        tool = env.get("LUMENTA_BLOG_TOOL") or "dog_blog_post"
         payload = json.dumps({
-            "tool": "seo_blog_post",
+            "tool": tool,
             "input": {
                 "topic": topic["title_seed"],
                 "keywords": topic["keywords"],
+                "category": CATEGORY_NAMES.get(topic.get("category"), ""),
                 "audience": "dog owners, global, English-speaking",
                 "tone": "professional",
                 "language": "en",
@@ -215,8 +220,10 @@ def call_lumenta(topic, env, dry_run):
             "Authorization": f"Bearer {env['LUMENTA_API_KEY']}",
             "Content-Type": "application/json",
         }
+        # Opus 5.5 s thinkingom treba ~80 s za članak (test 1.12.2026.) —
+        # 30 s zadanog timeouta bi svaki poziv prekinuo.
         status, body = http_request("POST", f"{env['LUMENTA_API_URL']}/api/v1/generate",
-                                     headers=headers, data=payload)
+                                     headers=headers, data=payload, timeout=300)
         return json.loads(body)["output"]
 
     # Anthropic zna vraćati 529 Overloaded u prozorima od više minuta (viđeno
@@ -305,6 +312,21 @@ def fetch_featured_image(title, env, dry_run, tags=None, topic=None):
 REFILL_THRESHOLD = 10
 REFILL_COUNT = 20
 
+# Kategorije koje automatski članci ne pokrivaju: gear postovi ne dobivaju
+# Short (VIDEO_EXCLUDE_CATEGORIES u generate_video.py), a svaki članak treba
+# imati video.
+POST_EXCLUDE_CATEGORIES = {"gear"}
+
+
+def eligible_topics(topics):
+    """Teme koje se smiju automatski objaviti: pending, iz niše (niche=True,
+    postavlja refill od 12/2026) i ne gear. Stare opće teme ostaju u
+    topics.json netaknute, ali se više ne biraju (AdSense: niska vrijednost)."""
+    return [t for t in topics
+            if t.get("status") == "pending"
+            and t.get("niche")
+            and t.get("category") not in POST_EXCLUDE_CATEGORIES]
+
 
 def refill_topics(topics, env, dry_run):
     """Dopuni topics.json novim temama preko Lumenta 'blog_topic_ideas' toola
@@ -325,7 +347,7 @@ def refill_topics(topics, env, dry_run):
                 "niche": ("Jack Russell Terriers and other small terriers: training, "
                           "behavior, energy, prey drive, gear and puppy raising — "
                           "practical guides from an owner raising a Jack Russell puppy"),
-                "categories": list(CATEGORY_NAMES.keys()),
+                "categories": [c for c in CATEGORY_NAMES if c not in POST_EXCLUDE_CATEGORIES],
                 "existing_titles": existing,
                 "count": REFILL_COUNT,
                 "language": "en",
@@ -352,13 +374,18 @@ def refill_topics(topics, env, dry_run):
         title = (nt.get("title_seed") or nt.get("title") or "").strip()
         category = nt.get("category")
         title = strip_unearned_claims(title)
-        if not title or title.lower() in existing_lower or category not in CATEGORY_NAMES:
+        if (not title or title.lower() in existing_lower or category not in CATEGORY_NAMES
+                or category in POST_EXCLUDE_CATEGORIES):
             continue
         topics.append({
             "title_seed": title,
             "category": category,
             "keywords": nt.get("keywords") or [],
             "status": "pending",
+            # Refill traži samo JRT nišu; tag daje Pexels upit za pasminu i
+            # stavlja članak na JRT hub.
+            "niche": True,
+            "tags": ["jack-russell"],
         })
         existing_lower.add(title.lower())
         added += 1
@@ -667,13 +694,18 @@ def main():
     env = load_env(ENV_PATH)
     topics = load_topics()
 
-    pending = [t for t in topics if t["status"] == "pending"]
+    pending = eligible_topics(topics)
     if len(pending) < REFILL_THRESHOLD:
-        log(f"Queue ispod praga ({len(pending)}/{REFILL_THRESHOLD} pending) — pokrećem auto-refill.")
+        log(f"Queue ispod praga ({len(pending)}/{REFILL_THRESHOLD} pending iz niše) — pokrećem auto-refill.")
         topics = refill_topics(topics, env, args.dry_run)
-        pending = [t for t in topics if t["status"] == "pending"]
+        pending = eligible_topics(topics)
+    if not pending and args.dry_run:
+        # Dry-run ne radi refill, pa bez tema iz niše nema što testirati —
+        # bez alerta, jer ništa nije pokvareno.
+        log("[dry-run] nema 'pending' tema iz niše (refill se u dry-runu ne radi) — kraj.")
+        return
     if not pending:
-        log("Nema 'pending' tema u topics.json — ništa za objaviti.")
+        log("Nema 'pending' tema iz niše u topics.json — ništa za objaviti.")
         send_alert("topics.json queue je prazan (refill nije pomogao) — post NIJE objavljen.", env)
         sys.exit(1)
 
